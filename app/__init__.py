@@ -1,5 +1,6 @@
 """Flask 应用工厂。"""
 
+import os
 from pathlib import Path
 
 from flask import Flask
@@ -11,7 +12,8 @@ def create_app(db_path=None):
     app = Flask(__name__)
     app.config["SECRET_KEY"] = "dev-secret-change-in-production"
     app.config["DB_PATH"] = Path(
-        db_path or Path(__file__).resolve().parent.parent / "data" / "app.db")
+        db_path or os.environ.get("DB_PATH")
+        or Path(__file__).resolve().parent.parent / "data" / "app.db")
 
     db.init_db(app)
 

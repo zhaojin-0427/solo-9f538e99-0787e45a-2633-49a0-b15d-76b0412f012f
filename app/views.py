@@ -7,8 +7,8 @@ from flask import Blueprint, current_app, flash, redirect, render_template, \
     request, url_for
 
 from . import db
-from .solver import MAX_DOORS, MAX_HEIGHT, Door, normalize_pair, solve, \
-    validate_door
+from .solver import DEFAULT_LIMIT, MAX_DOORS, MAX_GROUP_TEMPLATES, \
+    MAX_HEIGHT, Door, normalize_pair, solve, validate_door
 
 bp = Blueprint("main", __name__)
 
@@ -29,7 +29,7 @@ def parse_int_list(raw):
 
 def _current_limit(app):
     run, _ = db.load_latest_run(app)
-    return run["limit_value"] if run else MAX_DOORS
+    return run["limit_value"] if run else DEFAULT_LIMIT
 
 
 def _recompute(app, limit):
@@ -47,18 +47,42 @@ def _recompute(app, limit):
         for r in door_rows
     ]
     result = solve(doors, db.load_templates(app), limit)
+
+    plan = {
+        "new_templates": result["new_templates"],
+        "selected": result["selected"],
+        "groups": result["groups"],
+        "oversized": result["oversized"],
+        "oversized_groups": result["oversized_groups"],
+        "feasible": result["feasible"],
+    }
     if result["within_limit"]:
-        status, plan_json = "active", json.dumps(
-            {"new_templates": result["new_templates"],
-             "selected": result["selected"]},
-            ensure_ascii=False)
-        assignments = result["assignments"]
+        status, assignments = "active", result["assignments"]
     else:
-        # 超限：撤下旧单，仍记录最少需新制副数；已制模板原样保留
-        status, plan_json, assignments = "withdrawn", None, None
-    db.save_run(app, status, limit, result["min_new"], plan_json,
-                assignments, door_rows)
+        # 超限：撤下旧单，仍记录最少需新制副数与分组；已制模板原样保留
+        status, assignments = "withdrawn", None
+    db.save_run(app, status, limit, result["min_new"],
+                json.dumps(plan, ensure_ascii=False), assignments, door_rows)
     return True
+
+
+def _run_status_message(run):
+    plan = json.loads(run["plan_json"]) if run["plan_json"] else {}
+    if run["status"] == "active":
+        return (f"已重排并出单：整批最少新制 {run['min_new']} 副，"
+                f"未超过上限 {run['limit_value']} 副。", "ok")
+    if plan.get("oversized"):
+        labels = "、".join(
+            f"第{g['index']}组（{g['candidate_count']} 种）"
+            for g in plan["oversized_groups"])
+        return (f"有分组可用新模板超过 {MAX_GROUP_TEMPLATES} 种：{labels}，"
+                "整批撤单；门表、已制模板与新制上限已保留。", "warn")
+    if run["min_new"] is None:
+        return ("暂无可出单的完整方案，旧钻孔单已撤下；"
+                "门表与已制模板已保留。", "warn")
+    return (f"整批最少需新制 {run['min_new']} 副，超过上限 "
+            f"{run['limit_value']} 副，旧钻孔单已撤下；已制模板保留。",
+            "warn")
 
 
 @bp.route("/", methods=["GET"])
@@ -67,7 +91,11 @@ def index():
     templates = db.load_templates(current_app)
     run, details = db.load_latest_run(current_app)
     plan = json.loads(run["plan_json"]) if run and run["plan_json"] else None
-    limit_value = run["limit_value"] if run else MAX_DOORS
+    # 超限撤单也保留分组信息；旧库记录没有 plan_json 时给空结构兜底
+    if plan is None:
+        plan = {"new_templates": [], "selected": [], "groups": [],
+                "oversized": False, "oversized_groups": [], "feasible": True}
+    limit_value = run["limit_value"] if run else DEFAULT_LIMIT
     return render_template(
         "index.html",
         door_rows=door_rows,
@@ -78,6 +106,7 @@ def index():
         limit_value=limit_value,
         max_doors=MAX_DOORS,
         max_height=MAX_HEIGHT,
+        max_group_templates=MAX_GROUP_TEMPLATES,
     )
 
 
@@ -122,21 +151,18 @@ def submit_doors():
 
     if not doors:
         form_errors.append("请至少填写 1 扇门。")
+    if len(doors) > MAX_DOORS:
+        form_errors.append(f"每批最多 {MAX_DOORS} 扇门，当前 {len(doors)} 扇。")
     if form_errors:
         for msg in form_errors:
             flash(msg, "error")
         return redirect(url_for("main.index"))
 
     db.replace_doors(current_app, doors)
-    had_run = _recompute(current_app, limit)
-    if had_run:
+    if _recompute(current_app, limit):
         run, _ = db.load_latest_run(current_app)
-        if run["status"] == "active":
-            flash(f"已重排并出单：最少新制 {run['min_new']} 副，"
-                  f"未超过上限 {limit} 副。", "ok")
-        else:
-            flash(f"最少需新制 {run['min_new']} 副，超过上限 {limit} 副，"
-                  "旧钻孔单已撤下；已制模板保留。", "warn")
+        message, category = _run_status_message(run)
+        flash(message, category)
     return redirect(url_for("main.index"))
 
 
@@ -167,12 +193,26 @@ def add_template():
     if _recompute(current_app, _current_limit(current_app)):
         run, _ = db.load_latest_run(current_app)
         if run["status"] == "active":
-            flash(f"恢复出单：最少新制 {run['min_new']} 副，"
+            flash(f"恢复出单：整批最少新制 {run['min_new']} 副，"
                   f"在上限 {run['limit_value']} 副以内。", "ok")
         else:
-            flash(f"仍超限：最少需新制 {run['min_new']} 副，"
-                  f"上限 {run['limit_value']} 副。", "warn")
+            _flash_withdrawn(run, prefix="仍不能出单")
     return redirect(url_for("main.index"))
+
+
+def _flash_withdrawn(run, prefix):
+    plan = json.loads(run["plan_json"]) if run["plan_json"] else {}
+    if plan.get("oversized"):
+        labels = "、".join(
+            f"第{g['index']}组（{g['candidate_count']} 种）"
+            for g in plan["oversized_groups"])
+        flash(f"{prefix}：{labels} 可用新模板超过 "
+              f"{MAX_GROUP_TEMPLATES} 种，整批仍撤单。", "warn")
+    elif run["min_new"] is None:
+        flash(f"{prefix}：暂无可出单的完整方案。", "warn")
+    else:
+        flash(f"{prefix}：整批最少需新制 {run['min_new']} 副，"
+              f"上限 {run['limit_value']} 副。", "warn")
 
 
 @bp.route("/templates/<int:template_id>/delete", methods=["POST"])
@@ -187,8 +227,7 @@ def remove_template(template_id):
     if _recompute(current_app, limit):
         run, _ = db.load_latest_run(current_app)
         if run["status"] == "active":
-            flash(f"重排后出单：最少新制 {run['min_new']} 副。", "ok")
+            flash(f"重排后出单：整批最少新制 {run['min_new']} 副。", "ok")
         else:
-            flash(f"重排后超限：最少需新制 {run['min_new']} 副，"
-                  f"上限 {run['limit_value']} 副，钻孔单已撤下。", "warn")
+            _flash_withdrawn(run, prefix="重排后不能出单")
     return redirect(url_for("main.index"))

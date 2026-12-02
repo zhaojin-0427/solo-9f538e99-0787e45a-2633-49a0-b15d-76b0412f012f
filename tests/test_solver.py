@@ -3,7 +3,7 @@
 import itertools
 import unittest
 
-from app.solver import BOTTOM, MAX_DOORS, MAX_POSITIONS, Door, MadeTemplate, \
+from app.solver import MAX_DOORS, MAX_POSITIONS, Door, MadeTemplate, \
     normalize_pair, orientations_for, solve, validate_door
 
 
@@ -182,12 +182,173 @@ class TestSolve(unittest.TestCase):
             r = solve(doors, made, MAX_DOORS)
             self.assertEqual(r["min_new"], brute_force_min_new(doors, made))
 
-    def test_twelve_doors_perf(self):
+    def test_twelve_candidates_perf(self):
+        # 12 扇门、每扇 1 个上/下候选 -> 单组恰 12 种候选，指数枚举边界内
         doors = [make_door(f"d{i}", 600 + i, [35 + i], [500 + i])
-                 for i in range(MAX_DOORS)]
+                 for i in range(12)]
         r = solve(doors, [], MAX_DOORS)
         self.assertTrue(r["feasible"])
+        self.assertFalse(r["oversized"])
         self.assertEqual(r["min_new"], brute_force_min_new(doors, []))
+
+
+class TestBatchGrouping(unittest.TestCase):
+    """批量排单：已制直配、共用模板分组、同型合并、单组 12 种上限。"""
+
+    def test_made_doors_are_excluded_but_feed_candidates(self):
+        # 门1 可用已制 (35,660) 直配后不再进入新制求解；门2 单独新制 1 副。
+        doors = [
+            make_door("门1", 700, [35], [660]),
+            make_door("门2", 700, [40], [660]),
+        ]
+        made = [MadeTemplate(tid=1, name="T1", a=35, b=660)]
+        r = solve(doors, made, MAX_DOORS)
+        self.assertEqual(r["min_new"], 1)
+        self.assertTrue(r["assignments"][0]["template_id"] == 1)
+        self.assertFalse(r["assignments"][0]["is_new"])
+        self.assertTrue(r["assignments"][1]["is_new"])
+        self.assertEqual(r["assignments"][1]["group_index"], 1)
+        self.assertEqual(r["assignments"][0]["group_index"], None)
+
+    def test_made_doors_candidates_enable_sharing(self):
+        # 已制门（直配）与新制门共用同一刻度来源：
+        # 门A、门B 可用同一副新模板 (35,760)；门M 由已制模板直配但仍参与候选。
+        doors = [
+            make_door("门M", 800, [35], [760]),
+            make_door("门A", 800, [35], [760]),
+            make_door("门B", 700, [35], [660]),
+        ]
+        made = [MadeTemplate(tid=1, name="T1", a=35, b=760)]
+        r = solve(doors, made, MAX_DOORS)
+        # 门M、门A 都用已制；门B 新制 1 副
+        self.assertEqual(r["min_new"], 1)
+        self.assertEqual([a["is_new"] for a in r["assignments"]],
+                         [False, False, True])
+
+    def test_made_door_supplies_new_candidate(self):
+        # 已制门（直配）仍参与生成新制候选：门M 的孔位组合 (37,758)
+        # 让门N 靠门底多出一种可用新模板；若候选只取自新制门，门N 只剩
+        # (42,763)。
+        M = make_door("门M", 800, [37, 40], [758, 765])
+        N = make_door("门N", 800, [42], [763])
+        made = [MadeTemplate(tid=1, name="T1", a=40, b=765)]
+        r = solve([M, N], made, MAX_DOORS)
+        self.assertFalse(r["assignments"][0]["is_new"])
+        self.assertEqual(r["min_new"], 1)
+        self.assertEqual(r["new_templates"], [{"seq": 1, "a": 37, "b": 758}])
+        # 门N 的候选含由门M 贡献的 (37,758)，不含只由自己生成的 (42,763) 之外...
+        cands = {(c["a"], c["b"]) for c in r["groups"][0]["candidates"]}
+        self.assertEqual(cands, {(37, 758), (42, 763)})
+        asg_n = r["assignments"][1]
+        self.assertTrue(asg_n["is_new"])
+        self.assertEqual(asg_n["orientation"], "bottom")
+        self.assertEqual((asg_n["upper_pos"], asg_n["lower_pos"]), (42, 763))
+        # 只用 N 自己时候选仅 (42,763)，说明已制门确实补充了候选来源
+        solo = solve([N], [], MAX_DOORS)
+        solo_cands = {(c["a"], c["b"]) for c in solo["groups"][0]["candidates"]}
+        self.assertEqual(solo_cands, {(42, 763)})
+
+    def test_share_one_new_template_and_indirect_grouping(self):
+        # 门A/门C 可用 {p1,p2}，门B 只有 {p2}：经 p2 间接相连 -> 同组，
+        # 一副 p1 即可覆盖三扇门（门B 靠门底换算 (40,665)）。
+        doors = [
+            make_door("门A", 700, [35, 40], [660, 665]),
+            make_door("门B", 700, [40], [665]),
+            make_door("门C", 700, [35, 40], [660, 665]),
+        ]
+        r = solve(doors, [], MAX_DOORS)
+        self.assertEqual(r["min_new"], 1)
+        self.assertEqual(len(r["groups"]), 1)
+        self.assertEqual(r["groups"][0]["labels"], ["门A", "门B", "门C"])
+        self.assertEqual(r["new_templates"], [{"seq": 1, "a": 35, "b": 660}])
+        self.assertEqual(r["assignments"][1]["orientation"], "bottom")
+        self.assertEqual((r["assignments"][1]["upper_pos"],
+                          r["assignments"][1]["lower_pos"]), (40, 665))
+        for asg in r["assignments"]:
+            self.assertEqual(asg["group_index"], 1)
+            self.assertEqual(asg["new_seq"], 1)
+
+    def test_identical_usable_sets_counted_once(self):
+        # 门1、门3 可用模板集合完全相同 -> 求解时合并为一种；门2 是另一种。
+        doors = [
+            make_door("门1", 700, [35, 40], [660, 665]),
+            make_door("门2", 700, [40], [665]),
+            make_door("门3", 700, [35, 40], [660, 665]),
+        ]
+        r = solve(doors, [], MAX_DOORS)
+        self.assertEqual(len(r["groups"]), 1)
+        self.assertEqual(r["min_new"], 1)
+        self.assertEqual(r["groups"][0]["type_count"], 2)
+        self.assertEqual(r["groups"][0]["type_groups"],
+                         [["门1", "门3"], ["门2"]])
+        seqs = [a["new_seq"] for a in r["assignments"]]
+        self.assertEqual(len(set(seqs)), 1)
+
+    def test_group_candidate_cap_and_oversized_report(self):
+        # 一组 13 种候选（门1 12 种 + 门2 经共用模板间接相连再加 1 种）
+        # -> 超过 12，整批撤单并列出该组门
+        doors = [
+            make_door("门1", 700, [20, 21, 22], [600, 601, 602, 603]),
+            make_door("门2", 700, [20, 25], [600]),
+        ]
+        r = solve(doors, [], MAX_DOORS)
+        self.assertTrue(r["oversized"])
+        self.assertFalse(r["feasible"])
+        self.assertIsNone(r["min_new"])
+        self.assertFalse(r["within_limit"])
+        self.assertEqual(len(r["oversized_groups"]), 1)
+        g = r["oversized_groups"][0]
+        self.assertEqual(g["candidate_count"], 13)
+        self.assertEqual(g["labels"], ["门1", "门2"])
+        self.assertEqual(r["assignments"], [None, None])
+
+    def test_oversized_only_offending_group_reported(self):
+        # 两组：小组 1 种、大组 13 种 -> 只报大组，且不做跨组组合
+        small = [make_door("小1", 700, [35], [660])]
+        big = [
+            make_door("大1", 700, [20, 21, 22], [600, 601, 602, 603]),
+            make_door("大2", 700, [20, 25], [600]),
+        ]
+        r = solve(small + big, [], MAX_DOORS)
+        self.assertTrue(r["oversized"])
+        self.assertEqual(len(r["oversized_groups"]), 1)
+        g = r["oversized_groups"][0]
+        self.assertEqual(g["candidate_count"], 13)
+        self.assertEqual(g["labels"], ["大1", "大2"])
+        self.assertEqual(len(r["groups"]), 2)
+        self.assertEqual(r["groups"][0]["min_new"], 1)  # 小组仍先解出
+        self.assertEqual(r["groups"][1]["oversized"], True)
+
+    def test_forty_eight_doors_total_and_groups(self):
+        # 48 扇门、24 组、每组 2 扇：整批最少 24 副，分组独立求解
+        doors = []
+        for g in range(24):
+            u, low = 35 + g, 600 + g
+            doors.append(make_door(f"组{g}a", 700, [u], [low]))
+            doors.append(make_door(f"组{g}b", 700, [u], [low]))
+        r = solve(doors, [], MAX_DOORS)
+        self.assertFalse(r["oversized"])
+        self.assertEqual(len(r["groups"]), 24)
+        self.assertEqual(r["min_new"], 24)
+        self.assertEqual(len(r["new_templates"]), 24)
+        # 每组两扇门共用同一副新模板，但仍逐门给出靠端与实际孔位
+        for group in r["groups"]:
+            idx = group["door_indices"]
+            self.assertEqual(len(idx), 2)
+            self.assertEqual(r["assignments"][idx[0]]["new_seq"],
+                             r["assignments"][idx[1]]["new_seq"])
+            self.assertEqual(r["assignments"][idx[0]]["orientation"], "top")
+        self.assertEqual(len(r["assignments"]), 48)
+
+    def test_limit_judged_on_whole_batch(self):
+        # 各小组独立求最少副数后求和，再与整批上限比较
+        doors = [make_door(f"门{i}", 700, [30 + i], [600 + i])
+                 for i in range(3)]
+        r = solve(doors, [], limit=2)
+        self.assertEqual(r["min_new"], 3)
+        self.assertFalse(r["within_limit"])
+        r = solve(doors, [], limit=3)
+        self.assertTrue(r["within_limit"])
 
 
 class TestValidation(unittest.TestCase):

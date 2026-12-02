@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS run (
     created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     status        TEXT NOT NULL CHECK (status IN ('active', 'withdrawn')),
     limit_value   INTEGER NOT NULL,
-    min_new       INTEGER NOT NULL,
+    min_new       INTEGER,
     plan_json     TEXT
 );
 
@@ -43,15 +43,79 @@ CREATE TABLE IF NOT EXISTS run_door (
     lower_pos   INTEGER NOT NULL,
     is_new      INTEGER NOT NULL,
     template_id INTEGER REFERENCES template(id),
-    new_seq     INTEGER
+    new_seq     INTEGER,
+    group_no    INTEGER
 );
 """
+
+# 旧库升级：缺列时补列（沿用原 SQLite 卷）
+MIGRATIONS = (
+    ("run", "min_new", "INTEGER"),
+    ("run", "plan_json", "TEXT"),
+    ("run_door", "group_no", "INTEGER"),
+)
+
+# 旧版 run.min_new 是 NOT NULL；新逻辑在「单组超过 12 种、整批撤单」
+# 时没有可汇总的最少副数（NULL），需要原地重建该表放开约束。
+# 逐条执行（不用 executescript，避免其隐式 COMMIT 打断迁移事务）。
+RUN_REBUILD = (
+    """CREATE TABLE run_new (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    status        TEXT NOT NULL CHECK (status IN ('active', 'withdrawn')),
+    limit_value   INTEGER NOT NULL,
+    min_new       INTEGER,
+    plan_json     TEXT
+)""",
+    "INSERT INTO run_new (id, created_at, status, limit_value, min_new,"
+    " plan_json) SELECT id, created_at, status, limit_value, min_new,"
+    " plan_json FROM run",
+    "DROP TABLE run",
+    "ALTER TABLE run_new RENAME TO run",
+)
+
+
+def _columns(conn, table):
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _min_new_not_null(conn):
+    for row in conn.execute("PRAGMA table_info(run)"):
+        if row["name"] == "min_new":
+            return bool(row["notnull"])
+    return False
+
+
+def _migrate(conn):
+    for table, column, decl in MIGRATIONS:
+        if column not in _columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    if _min_new_not_null(conn):
+        conn.execute("DROP TABLE IF EXISTS run_new")
+        for statement in RUN_REBUILD:
+            conn.execute(statement)
 
 
 def init_db(app):
     app.config["DB_PATH"].parent.mkdir(parents=True, exist_ok=True)
-    with connect(app) as conn:
+    # 迁移期间需关闭外键（重建 run 时 run_door 仍引用它），故用独立连接，
+    # 不经过 connect()（后者会把外键打开）。
+    # 多 worker 同时启动时用 BEGIN IMMEDIATE 串行化建表/迁移，避免重复重建。
+    conn = sqlite3.connect(app.config["DB_PATH"], timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA foreign_keys = OFF")
         conn.executescript(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _migrate(conn)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
 
 
 @contextmanager
@@ -142,12 +206,12 @@ def save_run(app, status, limit_value, min_new, plan_json, assignments,
                 conn.execute(
                     "INSERT INTO run_door (run_id, door_id, a, b,"
                     " orientation, upper_pos, lower_pos, is_new,"
-                    " template_id, new_seq)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " template_id, new_seq, group_no)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (run_id, door_row["id"], asg["a"], asg["b"],
                      asg["orientation"], asg["upper_pos"], asg["lower_pos"],
                      1 if asg["is_new"] else 0, asg["template_id"],
-                     asg["new_seq"]),
+                     asg["new_seq"], asg.get("group_index")),
                 )
 
 

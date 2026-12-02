@@ -11,6 +11,7 @@
          margin: 0; padding: 24px; color:#1f2328; background:#fff; }
   h1 { font-size: 22px; margin: 0 0 4px; }
   h2 { font-size: 17px; margin: 24px 0 8px; border-left:4px solid #0969da; padding-left:8px; }
+  h3 { font-size: 14px; margin: 16px 0 6px; }
   .sub { color:#57606a; font-size: 13px; margin-bottom: 16px; }
   .card { border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; background:var(--bg); }
   table { border-collapse: collapse; width:100%; font-size: 13px; background:#fff; }
@@ -27,9 +28,12 @@
   .banner-withdrawn { border-left:6px solid var(--red); background:#ffebe9; padding:10px 14px; border-radius:6px; margin-bottom:12px; }
   .tag-new { background:#ddf4ff; color:#0969da; border:1px solid #54aeff66; border-radius:10px; padding:1px 8px; font-size:12px; }
   .tag-made { background:#fbefff; color:#8250df; border:1px solid #a869f066; border-radius:10px; padding:1px 8px; font-size:12px; }
+  .tag-group { background:#eaeef2; border-radius:10px; padding:1px 8px; font-size:12px; }
+  .tag-over { background:#ffebe9; color:var(--red); border:1px solid #ff818266; border-radius:10px; padding:1px 8px; font-size:12px; }
   .muted { color:#57606a; font-size:12px; }
   .nowrap { white-space:nowrap; }
   code { background:#eaeef2; padding:1px 5px; border-radius:4px; }
+  .door-inputs td { padding:4px 6px; }
 </style>
 </head>
 <body>
@@ -43,22 +47,33 @@
 {% endwith %}
 
 {% if run %}
+  {% set oversized_groups = plan.oversized_groups if plan and plan.oversized else [] %}
   {% if run.status == 'active' %}
   <div class="banner-active">
-    <strong>当前钻孔单有效</strong>（{{ run.created_at }}）—— 新制上限 {{ run.limit_value }} 副，本单新制
-    <strong>{{ run.min_new }}</strong> 副。
+    <strong>当前钻孔单有效</strong>（{{ run.created_at }}）—— 新制上限 {{ run.limit_value }} 副，本单整批新制
+    <strong>{{ run.min_new }}</strong> 副{% if plan and plan.groups %}，分 {{ plan.groups|length }} 组{% endif %}。
+  </div>
+  {% elif oversized_groups %}
+  <div class="banner-withdrawn">
+    <strong>分组候选超限，钻孔单已撤下</strong>（{{ run.created_at }}）——
+    {% for g in oversized_groups %}
+      第 {{ g.index }} 组可用新模板 <strong>{{ g.candidate_count }}</strong> 种（上限 {{ max_group_templates }} 种）：
+      {% for label in g.labels %}<span class="tag-over">{{ label }}</span> {% endfor %}
+      {% if not loop.last %}<br>{% endif %}
+    {% endfor %}
+    <br>门表、已制模板与新制上限均已保留；增删已制模板后自动重新分组重排，可出单时恢复钻孔单。
   </div>
   {% else %}
   <div class="banner-withdrawn">
-    <strong>超限，钻孔单已撤下</strong>（{{ run.created_at }}）—— 上限 {{ run.limit_value }} 副，最少需新制
+    <strong>超限，钻孔单已撤下</strong>（{{ run.created_at }}）—— 上限 {{ run.limit_value }} 副，整批最少需新制
     <strong>{{ run.min_new }}</strong> 副。登记已制模板或调整孔位/上限后将自动重新出单；已制模板全部保留。
   </div>
   {% endif %}
 {% endif %}
 
-<h2>① 门批录入（{{ max_doors }} 行以内，空行自动忽略）</h2>
+<h2>① 门批录入（最多 {{ max_doors }} 行，空行自动忽略）</h2>
 <form method="post" action="{{ url_for('main.submit_doors') }}">
-  <table>
+  <table class="door-inputs">
     <thead>
       <tr>
         <th style="width:40px">#</th>
@@ -88,8 +103,42 @@
   </p>
 </form>
 
+{% if plan and plan.groups %}
+<h2>② 分组与求解</h2>
+<div class="card">
+  <p class="muted" style="margin-top:0">能用已制模板的门先直接分配；其余门按「可共用同一副新模板」分组（间接相连也算同组）。
+    每组可用新模板不超过 {{ max_group_templates }} 种时组内求最少新制副数，再汇总整批。</p>
+  <table>
+    <thead>
+      <tr><th style="width:70px">组</th><th>门</th><th style="width:110px">可用新模板种类</th>
+          <th style="width:110px">求解类型数</th>
+          <th style="width:110px">本组新制副数</th><th>本组新模板</th></tr>
+    </thead>
+    <tbody>
+    {% for g in plan.groups %}
+      <tr>
+        <td><span class="tag-group">第{{ g.index }}组</span></td>
+        <td>{% for label in g.labels %}{{ label }}{% if not loop.last %}、{% endif %}{% endfor %}</td>
+        <td>{{ g.candidate_count }} 种</td>
+        <td>{% if g.oversized %}<span class="muted">—</span>{% else %}{{ g.type_count }} 类{% endif %}</td>
+        <td>{% if g.oversized %}<span class="tag-over">超过 {{ max_group_templates }} 种</span>
+            {% else %}{{ g.min_new }} 副{% endif %}</td>
+        <td>
+          {% if g.oversized %}<span class="muted">不做指数枚举，整批撤单</span>
+          {% for t in g.new_templates %}<code>({{ t.a }}, {{ t.b }})</code>{% if not loop.last %} {% endif %}
+          {% else %}<span class="muted">无需新制</span>{% endfor %}
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted" style="margin-bottom:0">求解类型数：可用新模板集合完全相同的门合并为一种，组内求解只按类型算；出单仍逐门列出靠端与实际孔位。</p>
+</div>
+{% endif %}
+
 {% if run and run.status == 'active' %}
-<h2>② 钻孔单（有效）</h2>
+<h2>③ 钻孔单（有效）</h2>
 <div class="card">
   <strong>新制模板钻孔清单（刻度从靠模端起量，a &lt; b）</strong>
   <table style="margin-top:8px">
@@ -107,7 +156,7 @@
   <table style="margin-top:8px">
     <thead>
       <tr>
-        <th>门</th><th>门高</th><th>使用模板</th><th>靠端</th>
+        <th>门</th><th>门高</th><th>组</th><th>使用模板</th><th>靠端</th>
         <th>模板刻度 (a, b)</th><th>门上实际孔位（上杯孔, 下杯孔）</th>
       </tr>
     </thead>
@@ -116,6 +165,7 @@
       <tr>
         <td>{{ d.label }}</td>
         <td>{{ d.height }}</td>
+        <td>{% if d.group_no %}第{{ d.group_no }}组{% else %}<span class="muted">已制直配</span>{% endif %}</td>
         <td>
           {% if d.is_new %}<span class="tag-new">新{{ d.new_seq }}</span>
           {% else %}<span class="tag-made">已制#{{ d.template_id }}</span>{% endif %}
@@ -127,17 +177,25 @@
     {% endfor %}
     </tbody>
   </table>
-  <p class="muted" style="margin-bottom:0">校验提示：靠门底时实际孔位 = (H-b, H-a)；表中实际孔位均落在该门填写的候选位内。</p>
+  <p class="muted" style="margin-bottom:0">校验提示：靠门底时实际孔位 = (H-b, H-a)；表中实际孔位均落在该门填写的候选位内。同组共用模板的门仍逐门注明靠端与实际孔位。</p>
 </div>
 {% elif run and run.status == 'withdrawn' %}
-<h2>② 钻孔单</h2>
+<h2>③ 钻孔单</h2>
 <div class="card">
+  {% if plan and plan.oversized %}
+  <p style="margin:0">
+    {% for g in plan.oversized_groups %}第{{ g.index }}组（{% for label in g.labels %}{{ label }}{% if not loop.last %}、{% endif %}{% endfor %}）可用新模板 {{ g.candidate_count }} 种，超过单组 {{ max_group_templates }} 种上限。
+    {% if not loop.last %}<br>{% endif %}{% endfor %}
+    整批不出钻孔清单。门表、已制模板与新制上限已保留；增删已制模板后自动重新分组，可出单时恢复。
+  </p>
+  {% else %}
   <p style="margin:0">本批最少需新制 <strong>{{ run.min_new }}</strong> 副模板，超过上限 {{ run.limit_value }} 副，
   旧单已撤下、不出钻孔清单。可在下方登记已制模板（按原刻度），或回到 ① 修改孔位/提高上限后重新提交。</p>
+  {% endif %}
 </div>
 {% endif %}
 
-<h2>③ 已制模板台账（SQLite，按原刻度保存）</h2>
+<h2>④ 已制模板台账（SQLite，按原刻度保存）</h2>
 <div class="card">
   <form method="post" action="{{ url_for('main.add_template') }}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <input type="text" name="name" placeholder="模板名称，如 T-01" style="width:160px" required>
@@ -152,7 +210,7 @@
     {% for t in templates %}
       <tr>
         <td>#{{ t.tid }}</td><td>{{ t.name }}</td><td>{{ t.a }}</td><td>{{ t.b }}</td>
-        <td class="muted">台账内</td>
+        <td class="muted">{{ t.created_at }}</td>
         <td>
           <form method="post" action="{{ url_for('main.remove_template', template_id=t.tid) }}"
                 onsubmit="return confirm('删除已制模板 {{ t.name }}？删除后立即重排。');" style="margin:0">

@@ -36,8 +36,9 @@ def latest(db_path):
     run = conn.execute("SELECT * FROM run ORDER BY id DESC LIMIT 1").fetchone()
     details = conn.execute(
         "SELECT d.label, rd.orientation, rd.a, rd.b, rd.upper_pos,"
-        " rd.lower_pos, rd.is_new FROM run_door rd JOIN door d"
-        " ON d.id = rd.door_id WHERE rd.run_id=? ORDER BY d.position",
+        " rd.lower_pos, rd.is_new, rd.group_no FROM run_door rd"
+        " JOIN door d ON d.id = rd.door_id WHERE rd.run_id=?"
+        " ORDER BY d.position",
         (run["id"],)).fetchall()
     tpls = conn.execute("SELECT id, name, a, b FROM template").fetchall()
     conn.close()
@@ -81,22 +82,52 @@ def main(db_path):
     assert (db_["a"], db_["b"]) == (35, 760)
     print("[3] 换端 OK：单副 (35,760)，门A靠门顶、门B靠门底(换算40,765)")
 
-    # 4) 改孔位使两扇门需求不同，上限 1 -> 再次撤单，已制模板保留
-    html = doors([
-        ("门A", 800, "35", "760"),
-        ("门B", 800, "50", "700"),
-    ], 1)
+    # 4) 48 扇门 = 24 组 × 2 扇，整批出单，逐门有靠端与孔位
+    rows = []
+    for g in range(24):
+        for suffix in ("a", "b"):
+            rows.append((f"组{g}{suffix}", 700, str(35 + g), str(600 + g)))
+    html = doors(rows, 24)
+    assert "当前钻孔单有效" in html
     run, details, tpls = latest(db_path)
-    assert run["status"] == "withdrawn" and run["min_new"] == 2
-    assert details == [] and len(tpls) == 1
-    print("[4] 改孔位重排超限 OK：min_new=2, 已制模板 T-01 仍保留")
+    assert run["status"] == "active" and run["min_new"] == 24
+    assert len(details) == 48
+    assert all(d["orientation"] in ("top", "bottom") for d in details)
+    groups = {d["group_no"] for d in details}
+    assert len(groups) == 24
+    print("[4] 48 扇门批量 OK：24 组、每组 1 副、逐门 48 条明细")
 
-    # 5) 录入非法数据 -> 报错且不产生新 run
+    # 5) 单组超 12 种 -> 撤单并列出该组门；登记已制模板后恢复
+    rows = [
+        ("门1", 700, "20, 21, 22", "600, 601, 602, 603"),
+        ("门2", 700, "20, 25", "600"),
+    ]
+    html = doors(rows, 12)
+    assert "分组候选超限" in html and "13" in html
+    run, details, tpls = latest(db_path)
+    assert run["status"] == "withdrawn" and run["min_new"] is None
+    assert details == []
+    assert len(tpls) == 1  # 只剩第 2 步登记的 T-01，与本批门孔位无关
+    print("[5] 单组 13 种超 12 撤单 OK：列出 门1/门2，无明细")
+
+    html = post("/templates", {"name": "T-big", "a": "22", "b": "603"})
+    assert "恢复出单" in html
+    run, details, tpls = latest(db_path)
+    assert run["status"] == "active" and len(details) == 2
+    print("[6] 登记已制模板后恢复 OK：组内候选回落到上限内")
+
+    big_id = next(t["id"] for t in tpls if t["name"] == "T-big")
+    html = post(f"/templates/{big_id}/delete", {})
+    run, details, tpls = latest(db_path)
+    assert run["status"] == "withdrawn" and details == []
+    print("[7] 删除模板后再撤单 OK：门表与上限保留")
+
+    # 6) 录入非法数据 -> 报错且不产生新 run
     html = doors([("坏门", 0, "35", "660")], 1)
     assert "门高须在" in html
     run2, _, _ = latest(db_path)
-    assert run2["min_new"] == 2  # 仍是上一次的 run
-    print("[5] 非法录入被拒 OK，历史 run 未被覆盖")
+    assert run2["id"] == run["id"]  # 仍是上一次的 run
+    print("[8] 非法录入被拒 OK，历史 run 未被覆盖")
 
     print("ALL SMOKE CHECKS PASSED")
 
